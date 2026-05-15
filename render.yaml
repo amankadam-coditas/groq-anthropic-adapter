@@ -3,7 +3,7 @@ services:
     name: groq-anthropic-adapter
     runtime: python
     buildCommand: uv sync
-    startCommand: uv run uvicorn adaptor.main:app --host 0.0.0.0 --port $PORT
+    startCommand: uv run serve
     envVars:
       - key: GROQ_API_KEY
         sync: false          # fill this in the Render dashboard
