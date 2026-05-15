@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: groq-anthropic-adapter
+    runtime: python
+    buildCommand: uv sync
+    startCommand: uv run uvicorn adaptor.main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: GROQ_API_KEY
+        sync: false          # fill this in the Render dashboard
+      - key: GROQ_DEFAULT_MODEL
+        value: llama-3.3-70b-versatile
+      - key: CACHE_TTL_SECONDS
+        value: "300"
