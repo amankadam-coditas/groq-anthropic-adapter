@@ -35,10 +35,17 @@ from .converter import (
     groq_response_to_anthropic,
     resolve_model,
 )
+from .anthropic_client import AnthropicClient
 from .groq_client import GroqClient
 from .models import ErrorDetail, ErrorResponse, MessagesRequest
 
 load_dotenv()
+
+# Fixed upper bound for max_tokens — clamped before cache-key computation
+# and backend dispatch so every backend and the cache see the same value.
+MAX_TOKEN_WINDOW = 8000
+
+BACKENDS = ("groq", "anthropic")
 
 app = FastAPI(
     title="Anthropic → Groq Adapter",
@@ -58,12 +65,48 @@ async def _startup() -> None:
         warnings.warn("GROQ_API_KEY is not set — requests will fail.")
 
 
-def _groq_client(api_key_header: str = "") -> GroqClient:
+def _key_from_authorization(authorization: str) -> str:
+    # Accept both "Bearer <key>" and a raw key in the Authorization header
+    value = authorization.strip()
+    if value.lower().startswith("bearer "):
+        return value[len("bearer "):].strip()
+    return value
+
+
+def _resolve_backend(header_value: str) -> str:
+    # Per-request x-adapter-backend header wins over the ADAPTER_BACKEND env var
+    raw = (header_value or "").strip() or os.getenv("ADAPTER_BACKEND", "groq")
+    backend = raw.strip().lower()
+    if backend not in BACKENDS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid backend '{raw}' — must be one of: {', '.join(BACKENDS)}",
+        )
+    return backend
+
+
+def _groq_client(api_key_header: str = "", authorization: str = "") -> GroqClient:
     # Header takes priority — lets callers pass their Groq key as x-api-key
-    key = api_key_header.strip() or os.getenv("GROQ_API_KEY", "")
+    key = (
+        api_key_header.strip()
+        or _key_from_authorization(authorization)
+        or os.getenv("GROQ_API_KEY", "")
+    )
     if not key:
         raise HTTPException(status_code=401, detail="No API key provided — set GROQ_API_KEY or pass x-api-key header")
     return GroqClient(api_key=key)
+
+
+def _anthropic_client(api_key_header: str = "", authorization: str = "") -> AnthropicClient:
+    # Header takes priority — lets callers pass their Anthropic key as x-api-key
+    key = (
+        api_key_header.strip()
+        or _key_from_authorization(authorization)
+        or os.getenv("ANTHROPIC_API_KEY", "")
+    )
+    if not key:
+        raise HTTPException(status_code=401, detail="No API key provided — set ANTHROPIC_API_KEY or pass x-api-key header")
+    return AnthropicClient(api_key=key)
 
 
 def _default_model() -> str:
@@ -92,7 +135,14 @@ async def messages(
     req: MessagesRequest,                           # FastAPI validates + 422s automatically
     x_api_key: str = Header(default=""),           # Anthropic SDK sends this
     authorization: str = Header(default=""),        # some clients use Bearer
+    x_adapter_backend: str = Header(default=""),    # per-request backend override
 ) -> Any:
+
+    # Clamp before cache-key computation and backend dispatch so the cache
+    # key and both backends all see the same max_tokens value.
+    req.max_tokens = min(req.max_tokens, MAX_TOKEN_WINDOW)
+
+    backend = _resolve_backend(x_adapter_backend)
 
     cacheable = request_is_cacheable(req)
     cache_key = build_cache_key(req) if cacheable else None
@@ -126,11 +176,61 @@ async def messages(
             )
 
     # -------------------------------------------------------------------
+    # Cache MISS — native Anthropic backend (near-passthrough)
+    # -------------------------------------------------------------------
+    if backend == "anthropic":
+        client = _anthropic_client(x_api_key, authorization)
+        payload = req.model_dump(exclude={"stream"})
+
+        if req.stream:
+            async def anthropic_event_stream():
+                try:
+                    async for event in client.messages_stream(payload):
+                        event_name = event.get("type", "message")
+                        yield f"event: {event_name}\ndata: {json.dumps(event)}\n\n"
+                except httpx.HTTPStatusError as exc:
+                    err = {
+                        "type": "error",
+                        "error": {
+                            "type": "api_error",
+                            "message": f"Anthropic API error {exc.response.status_code}: {exc.response.text}",
+                        },
+                    }
+                    yield f"event: error\ndata: {json.dumps(err)}\n\n"
+
+            return StreamingResponse(
+                anthropic_event_stream(),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                    "X-Cache": "MISS" if cacheable else "BYPASS",
+                },
+            )
+
+        try:
+            upstream_resp = await client.messages(payload)
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            try:
+                detail = exc.response.json()
+            except Exception:
+                detail = exc.response.text
+            raise HTTPException(status_code=status, detail=detail)
+
+        if cacheable and cache_key:
+            cacheable_resp = make_cache_miss_response(upstream_resp, cached_tokens)
+            response_cache.set(cache_key, cacheable_resp)
+            return JSONResponse(content=cacheable_resp, headers={"X-Cache": "MISS"})
+
+        return JSONResponse(content=upstream_resp, headers={"X-Cache": "BYPASS"})
+
+    # -------------------------------------------------------------------
     # Cache MISS — call Groq
     # -------------------------------------------------------------------
     groq_model = resolve_model(req.model, _default_model())
     payload = anthropic_request_to_groq(req, groq_model)
-    client = _groq_client(x_api_key)
+    client = _groq_client(x_api_key, authorization)
 
     # -----------------------------------------------------------------------
     # Streaming response
