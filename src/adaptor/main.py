@@ -183,11 +183,46 @@ async def messages(
         payload = req.model_dump(exclude={"stream"})
 
         if req.stream:
+            # For streaming cache misses we accumulate the full response in
+            # memory so we can store it in the cache after the stream ends.
+            accumulated: dict[str, Any] = {}
+
             async def anthropic_event_stream():
+                content_blocks: dict[int, dict] = {}
+                text_parts: dict[int, list[str]] = {}
+                json_parts: dict[int, list[str]] = {}
+                state: dict = {}
+
                 try:
                     async for event in client.messages_stream(payload):
                         event_name = event.get("type", "message")
                         yield f"event: {event_name}\ndata: {json.dumps(event)}\n\n"
+
+                        # Accumulate events into a full response for caching
+                        if event_name == "message_start":
+                            msg = event.get("message", {})
+                            accumulated["id"] = msg.get("id", "")
+                            accumulated["model"] = msg.get("model", req.model)
+                            usage = msg.get("usage", {})
+                            accumulated["input_tokens"] = usage.get("input_tokens", 0)
+                        elif event_name == "content_block_start":
+                            idx = event.get("index", 0)
+                            content_blocks[idx] = dict(event.get("content_block", {}))
+                        elif event_name == "content_block_delta":
+                            idx = event.get("index", 0)
+                            delta = event.get("delta", {})
+                            if delta.get("type") == "text_delta":
+                                text_parts.setdefault(idx, []).append(delta.get("text", ""))
+                            elif delta.get("type") == "input_json_delta":
+                                json_parts.setdefault(idx, []).append(delta.get("partial_json", ""))
+                        elif event_name == "message_delta":
+                            delta = event.get("delta", {})
+                            if delta.get("stop_reason"):
+                                state["stop_reason"] = delta["stop_reason"]
+                            usage = event.get("usage", {})
+                            if "output_tokens" in usage:
+                                state["output_tokens"] = usage["output_tokens"]
+
                 except httpx.HTTPStatusError as exc:
                     err = {
                         "type": "error",
@@ -197,6 +232,36 @@ async def messages(
                         },
                     }
                     yield f"event: error\ndata: {json.dumps(err)}\n\n"
+                    return
+
+                # Store in cache after stream completes
+                if cacheable and cache_key:
+                    blocks: list[dict] = []
+                    for idx in sorted(content_blocks):
+                        block = content_blocks[idx]
+                        if block.get("type") == "text":
+                            block["text"] = "".join(text_parts.get(idx, []))
+                        elif block.get("type") == "tool_use":
+                            try:
+                                block["input"] = json.loads("".join(json_parts.get(idx, [])))
+                            except json.JSONDecodeError:
+                                block["input"] = {"_raw": "".join(json_parts.get(idx, []))}
+                        blocks.append(block)
+                    full_resp = {
+                        "id": accumulated.get("id", f"msg_{uuid.uuid4().hex[:24]}"),
+                        "type": "message",
+                        "role": "assistant",
+                        "content": blocks,
+                        "model": accumulated.get("model", req.model),
+                        "stop_reason": state.get("stop_reason", "end_turn"),
+                        "stop_sequence": None,
+                        "usage": {
+                            "input_tokens": accumulated.get("input_tokens", 0),
+                            "output_tokens": state.get("output_tokens", 0),
+                        },
+                    }
+                    cacheable_resp = make_cache_miss_response(full_resp, cached_tokens)
+                    response_cache.set(cache_key, cacheable_resp)
 
             return StreamingResponse(
                 anthropic_event_stream(),
