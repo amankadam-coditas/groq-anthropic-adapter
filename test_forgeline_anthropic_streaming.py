@@ -228,3 +228,34 @@ def test_anthropic_stream_error_event_on_upstream_http_status_error(client, monk
     assert data["type"] == "error"
     assert data["error"]["type"] == "api_error"
     assert "500" in data["error"]["message"]
+
+
+def test_anthropic_stream_header_override_wins_over_env_groq(client, monkeypatch):
+    monkeypatch.setenv("ADAPTER_BACKEND", "groq")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-test-key")
+    resp = client.post(
+        "/v1/messages",
+        json=BASE_PAYLOAD,
+        headers={"x-adapter-backend": "anthropic", "x-api-key": ANTHROPIC_KEY},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/event-stream")
+    events = _parse_sse(resp.text)
+    assert [name for name, _ in events] == [e["type"] for e in STREAM_EVENTS]
+    assert len(FakeAnthropicClient.instances) == 1
+
+
+def test_anthropic_stream_media_type_is_text_event_stream(client, monkeypatch):
+    # AC-2: response media_type is exactly text/event-stream
+    monkeypatch.setenv("ADAPTER_BACKEND", "anthropic")
+    resp = client.post("/v1/messages", json=BASE_PAYLOAD)
+    assert resp.headers["content-type"].split(";")[0].strip() == "text/event-stream"
+
+
+def test_anthropic_stream_missing_key_returns_401(client, monkeypatch):
+    monkeypatch.setenv("ADAPTER_BACKEND", "anthropic")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    resp = client.post("/v1/messages", json=BASE_PAYLOAD)
+    assert resp.status_code == 401
+    assert resp.json()["type"] == "error"
+    assert FakeAnthropicClient.instances == []

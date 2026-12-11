@@ -244,3 +244,88 @@ def test_max_tokens_clamped_to_window(client, monkeypatch):
     resp = client.post("/v1/messages", json=payload)
     assert resp.status_code == 200
     assert FakeAnthropicClient.instances[0].messages_calls[0]["max_tokens"] == main.MAX_TOKEN_WINDOW == 8000
+
+
+# ---------------------------------------------------------------------------
+# AC-1 / AC-3 / AC-4 edge cases
+# ---------------------------------------------------------------------------
+
+def test_anthropic_passthrough_uses_model_verbatim_no_mapping(client, monkeypatch):
+    # claude-opus-4-7 is in MODEL_MAP (would become a llama id on the groq path);
+    # the anthropic backend must forward the requested model verbatim.
+    monkeypatch.setenv("ADAPTER_BACKEND", "anthropic")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", ANTHROPIC_KEY)
+    payload = {**BASE_PAYLOAD, "model": "claude-opus-4-7"}
+    resp = client.post("/v1/messages", json=payload)
+    assert resp.status_code == 200
+    sent = FakeAnthropicClient.instances[0].messages_calls[0]
+    assert sent["model"] == "claude-opus-4-7"
+    assert resp.json()["model"] == "claude-sonnet-4-5"  # native upstream response returned as-is
+
+
+def test_anthropic_nonstream_x_cache_header_present(client, monkeypatch):
+    monkeypatch.setenv("ADAPTER_BACKEND", "anthropic")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", ANTHROPIC_KEY)
+    resp = client.post("/v1/messages", json=BASE_PAYLOAD)
+    assert resp.headers["X-Cache"] in ("MISS", "BYPASS", "HIT")
+    assert resp.headers["X-Cache"] == "BYPASS"  # no cache_control block
+
+    resp_cached = client.post("/v1/messages", json=CACHEABLE_PAYLOAD)
+    assert resp_cached.headers["X-Cache"] == "MISS"
+
+
+def test_groq_path_unchanged_resolve_model_and_converter(client, monkeypatch):
+    # AC-3: default backend still maps the model and converts the payload
+    monkeypatch.setenv("GROQ_API_KEY", GROQ_KEY)
+    payload = {**BASE_PAYLOAD, "model": "claude-haiku-4-5"}
+    resp = client.post("/v1/messages", json=payload)
+    assert resp.status_code == 200
+    sent = FakeGroqClient.instances[0].chat_calls[0]
+    assert sent["model"] == "llama-3.1-8b-instant"  # resolve_model via MODEL_MAP
+    assert sent["messages"] == [{"role": "user", "content": "Hello"}]  # converted shape
+    # response is Anthropic-shaped with the original requested model
+    body = resp.json()
+    assert body["type"] == "message"
+    assert body["model"] == "claude-haiku-4-5"
+    assert FakeAnthropicClient.instances == []
+
+
+def test_anthropic_401_body_is_anthropic_shaped_error_response(client, monkeypatch):
+    # AC-4: ErrorResponse = {"type": "error", "error": {"type": ..., "message": ...}}
+    monkeypatch.setenv("ADAPTER_BACKEND", "anthropic")
+    resp = client.post("/v1/messages", json=BASE_PAYLOAD)
+    assert resp.status_code == 401
+    body = resp.json()
+    assert body["type"] == "error"
+    assert set(body["error"].keys()) == {"type", "message"}
+    assert isinstance(body["error"]["type"], str)
+    assert "ANTHROPIC_API_KEY" in body["error"]["message"]
+
+
+def test_invalid_request_returns_422_error_response(client, monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", GROQ_KEY)
+    resp = client.post("/v1/messages", json={"model": "claude-sonnet-4-5"})  # missing max_tokens/messages
+    assert resp.status_code == 422
+    body = resp.json()
+    assert body["type"] == "error"
+    assert body["error"]["type"] == "invalid_request_error"
+
+
+def test_empty_messages_edge_case_groq(client, monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", GROQ_KEY)
+    payload = {**BASE_PAYLOAD, "messages": []}
+    resp = client.post("/v1/messages", json=payload)
+    assert resp.status_code == 200
+    assert resp.headers["X-Cache"] == "BYPASS"
+    assert len(FakeGroqClient.instances) == 1
+    assert FakeAnthropicClient.instances == []
+
+
+def test_empty_messages_edge_case_anthropic(client, monkeypatch):
+    monkeypatch.setenv("ADAPTER_BACKEND", "anthropic")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", ANTHROPIC_KEY)
+    payload = {**BASE_PAYLOAD, "messages": []}
+    resp = client.post("/v1/messages", json=payload)
+    assert resp.status_code == 200
+    sent = FakeAnthropicClient.instances[0].messages_calls[0]
+    assert sent["messages"] == []

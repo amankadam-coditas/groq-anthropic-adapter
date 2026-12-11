@@ -126,3 +126,45 @@ def test_messages_stream_error_propagates():
     with pytest.raises(httpx.HTTPStatusError) as exc_info:
         asyncio.run(run())
     assert exc_info.value.response.status_code == 429
+
+
+def test_messages_posts_to_anthropic_messages_endpoint():
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["method"] = request.method
+        return httpx.Response(200, json={"ok": True})
+
+    async def run():
+        client = _make_client(handler)
+        await client.messages(PAYLOAD)
+
+    asyncio.run(run())
+    assert captured["method"] == "POST"
+    assert captured["url"] == "https://api.anthropic.com/v1/messages"
+
+
+def test_messages_stream_skips_blank_event_and_malformed_lines():
+    sse_body = (
+        "\n"
+        "event: message_start\n"
+        'data: {"type": "message_start"}\n'
+        "\n"
+        "data: not-json{{{\n"
+        "\n"
+        'data: {"type": "message_stop"}\n'
+        "\n"
+        "data: [DONE]\n"
+        "\n"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=sse_body, headers={"Content-Type": "text/event-stream"})
+
+    async def run():
+        client = _make_client(handler)
+        return [event async for event in client.messages_stream(PAYLOAD)]
+
+    received = asyncio.run(run())
+    assert received == [{"type": "message_start"}, {"type": "message_stop"}]
